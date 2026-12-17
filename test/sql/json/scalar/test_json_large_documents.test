@@ -1,0 +1,88 @@
+# name: test/sql/json/scalar/test_json_large_documents.test
+# description: Test JSON functions on vectors that mix small and large documents
+# group: [scalar]
+
+require json
+
+statement ok
+CREATE TABLE docs AS
+SELECT i, pad, CASE WHEN i % 7 = 0 THEN NULL ELSE
+	'{"short":"s' || i || '","long":"a string that is not inlined ' || i || '","a key that is not inlined ' || i || '":' || i ||
+	',"nested":{"v":["first list element ' || i || '",' || i || ',null]},"escaped":"quote \" number ' || i ||
+	'","pad":"' || repeat('p', pad) || '"}' END AS j
+FROM (SELECT i, CASE WHEN i % 3 = 0 THEN 10000 ELSE i % 5 END AS pad FROM range(5000) t(i));
+
+# strings that point into the document
+query I
+SELECT count(*) FROM docs WHERE j IS NOT NULL AND (
+	json_extract_string(j, '$.short') IS DISTINCT FROM 's' || i OR
+	json_extract_string(j, '$.long') IS DISTINCT FROM 'a string that is not inlined ' || i OR
+	json_extract_string(j, '$.escaped') IS DISTINCT FROM 'quote " number ' || i OR
+	json_value(j, '$.long') IS DISTINCT FROM '"a string that is not inlined ' || i || '"' OR
+	length(json_extract_string(j, '$.pad')) IS DISTINCT FROM pad)
+----
+0
+
+# serialized values
+query I
+SELECT count(*) FROM docs WHERE j IS NOT NULL AND (
+	json_extract(j, '$.nested')::VARCHAR IS DISTINCT FROM '{"v":["first list element ' || i || '",' || i || ',null]}' OR
+	(j::JSON).nested::VARCHAR IS DISTINCT FROM '{"v":["first list element ' || i || '",' || i || ',null]}' OR
+	json_extract(j, '$')::VARCHAR IS DISTINCT FROM j OR
+	json_extract(json_pretty(j::JSON), '$')::VARCHAR IS DISTINCT FROM j)
+----
+0
+
+# non-constant path
+query I
+SELECT count(*) FROM docs WHERE j IS NOT NULL AND
+	json_extract_string(j, CASE WHEN i % 2 = 0 THEN '$.long' ELSE '$.nested.v[0]' END) IS DISTINCT FROM
+	CASE WHEN i % 2 = 0 THEN 'a string that is not inlined ' ELSE 'first list element ' END || i
+----
+0
+
+# wildcards, multiple paths and keys
+query I
+SELECT count(*) FROM docs WHERE j IS NOT NULL AND (
+	json_extract_string(j, '$.nested.v[*]') IS DISTINCT FROM ['first list element ' || i, i::VARCHAR, NULL] OR
+	json_extract_string(j, ['$.long', '$.missing', '$.short']) IS DISTINCT FROM
+		['a string that is not inlined ' || i, NULL, 's' || i] OR
+	json_keys(j) IS DISTINCT FROM
+		['short', 'long', 'a key that is not inlined ' || i, 'nested', 'escaped', 'pad'] OR
+	json_keys(j, ['$', '$.nested']) IS DISTINCT FROM
+		[['short', 'long', 'a key that is not inlined ' || i, 'nested', 'escaped', 'pad'], ['v']])
+----
+0
+
+# functions that do not return strings
+query IIII
+SELECT count(*) FILTER (json_valid(j)),
+       count(*) FILTER (json_contains(j, '{"nested":{}}')),
+       count(*) FILTER (json_contains(j, json_extract(j, '$.nested'))),
+       count(*) FILTER (json_exists(j, '$.long'))
+FROM docs
+----
+4285	4285	4285	4285
+
+query I
+SELECT count(*) FROM docs WHERE j IS NULL AND json_extract_string(j, '$.long') IS NOT NULL
+----
+0
+
+# parsed documents are released after every row - together they do not fit in the memory limit
+statement ok
+CREATE TABLE large_docs AS
+SELECT '{"name":"not an inlined string","v":[' || repeat('1.25,', 40000) || '0]}' AS j FROM range(500);
+
+statement ok
+SET threads=1;
+
+statement ok
+SET memory_limit='250MB';
+
+query IIIII
+SELECT count(json_extract_string(j, '$.name')), count(json_extract(j, ['$.name'])), count(json_keys(j)),
+       count(*) FILTER (json_valid(j)), count(*) FILTER (json_contains(j, '"not an inlined string"'))
+FROM large_docs
+----
+500	500	500	500	500

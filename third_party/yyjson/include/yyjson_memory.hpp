@@ -44,6 +44,16 @@ public:
 		arena_allocator.Reset();
 	}
 
+	//! Copies a string into this allocator, unless it is inlined
+	string_t CopyString(const string_t &str) {
+		if (str.IsInlined()) {
+			return str;
+		}
+		auto data = char_ptr_cast(arena_allocator.Allocate(str.GetSize()));
+		memcpy(data, str.GetData(), str.GetSize());
+		return string_t(data, UnsafeNumericCast<uint32_t>(str.GetSize()));
+	}
+
 	//! Retains the allocator in every string vector of a (possibly nested) vector
 	void AddBuffer(Vector &vector) {
 		switch (vector.GetType().InternalType()) {

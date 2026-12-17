@@ -27,15 +27,15 @@ public:
 	template <class T>
 	static void UnaryExecute(DataChunk &args, ExpressionState &state, Vector &result, const json_function_t<T> fun) {
 		auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
-		auto alc = lstate.json_allocator->GetYYAlc();
 
 		const auto &inputs = args.data[0];
 		UnaryExecutor::Execute<string_t, T>(inputs, result, [&](string_t input) -> optional<T> {
+			auto alc = lstate.GetRowAllocator(input);
 			auto doc = JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc);
-			return fun(doc->root, alc, result);
+			return Persist(fun(doc->root, alc, result), result, alc, *lstate.json_allocator);
 		});
 
-		JSONAllocator::AddBuffer(result, alc);
+		lstate.json_allocator->AddBuffer(result);
 	}
 
 	//! Two-argument JSON read function (with path query), i.e. json_type('[1, 2, 3]', '$[0]')
@@ -44,7 +44,6 @@ public:
 		auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 		const auto &info = func_expr.BindInfo()->Cast<JSONReadFunctionData>();
 		auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
-		auto alc = lstate.json_allocator->GetYYAlc();
 
 		const auto &inputs = args.data[0];
 		if (info.constant) { // Constant path
@@ -52,6 +51,7 @@ public:
 			const idx_t &len = info.len;
 			if (info.path_type == JSONCommon::JSONPathType::REGULAR) {
 				UnaryExecutor::Execute<string_t, T>(inputs, result, [&](string_t input) -> optional<T> {
+					auto alc = lstate.GetRowAllocator(input);
 					auto doc = JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc);
 					// Use the path elements parsed at bind time when available
 					auto val = info.use_elements ? JSONCommon::GetPathElements(doc->root, info.elements)
@@ -59,7 +59,7 @@ public:
 					if (SET_NULL_IF_NOT_FOUND && !val) {
 						return nullopt;
 					} else {
-						return fun(val, alc, result);
+						return Persist(fun(val, alc, result), result, alc, *lstate.json_allocator);
 					}
 				});
 			} else {
@@ -68,6 +68,7 @@ public:
 				UnaryExecutor::Execute<string_t, list_entry_t>(inputs, result, [&](string_t input) {
 					vals.clear();
 
+					auto alc = lstate.GetRowAllocator(input);
 					auto doc = JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc);
 					JSONCommon::GetWildcardPath(doc->root, ptr, len, vals);
 
@@ -83,7 +84,7 @@ public:
 					for (idx_t i = 0; i < vals.size(); i++) {
 						auto &val = vals[i];
 						D_ASSERT(val != nullptr); // Wildcard extract shouldn't give back nullptrs
-						auto fun_result = fun(val, alc, child_entry);
+						auto fun_result = Persist(fun(val, alc, child_entry), child_entry, alc, *lstate.json_allocator);
 						if (fun_result.has_value()) {
 							child_vals[current_size + i] = fun_result.value();
 						} else {
@@ -107,16 +108,17 @@ public:
 			}
 			BinaryExecutor::Execute<string_t, string_t, T>(
 			    inputs, *casted_paths, result, args.size(), [&](string_t input, string_t path) -> optional<T> {
+				    auto alc = lstate.GetRowAllocator(input);
 				    auto doc = JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc);
 				    auto val = JSONCommon::Get(doc->root, path, args.data[1].GetType().IsIntegral());
 				    if (SET_NULL_IF_NOT_FOUND && !val) {
 					    return nullopt;
 				    } else {
-					    return fun(val, alc, result);
+					    return Persist(fun(val, alc, result), result, alc, *lstate.json_allocator);
 				    }
 			    });
 		}
-		JSONAllocator::AddBuffer(result, alc);
+		lstate.json_allocator->AddBuffer(result);
 	}
 
 	//! JSON read function with list of path queries, i.e. json_type('[1, 2, 3]', ['$[0]', '$[1]'])
@@ -125,7 +127,6 @@ public:
 		auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 		const auto &info = func_expr.BindInfo()->Cast<JSONReadManyFunctionData>();
 		auto &lstate = JSONFunctionLocalState::ResetAndGet(state);
-		auto alc = lstate.json_allocator->GetYYAlc();
 		D_ASSERT(info.ptrs.size() == info.lens.size());
 
 		const auto count = args.size();
@@ -154,6 +155,7 @@ public:
 				continue;
 			}
 
+			auto alc = lstate.GetRowAllocator(inputs[idx]);
 			auto doc = JSONCommon::ReadDocument(inputs[idx], JSONCommon::READ_FLAG, alc);
 			for (idx_t path_i = 0; path_i < num_paths; path_i++) {
 				auto child_idx = offset + path_i;
@@ -163,7 +165,7 @@ public:
 				if (SET_NULL_IF_NOT_FOUND && !val) {
 					child_validity.SetInvalid(child_idx);
 				} else {
-					auto fun_result = fun(val, alc, child);
+					auto fun_result = Persist(fun(val, alc, child), child, alc, *lstate.json_allocator);
 					if (fun_result.has_value()) {
 						child_data[child_idx] = fun_result.value();
 					} else {
@@ -177,7 +179,31 @@ public:
 			offset += num_paths;
 		}
 		ListVector::SetListSize(result, offset);
-		JSONAllocator::AddBuffer(result, alc);
+		lstate.json_allocator->AddBuffer(result);
+	}
+
+private:
+	//! Copies the strings of a result to the result allocator if the row was parsed with a different allocator
+	template <class T>
+	static optional<T> Persist(optional<T> value, Vector &, yyjson_alc *, JSONAllocator &) {
+		return value;
+	}
+	static optional<string_t> Persist(optional<string_t> value, Vector &, yyjson_alc *alc, JSONAllocator &allocator) {
+		if (!value.has_value() || alc == allocator.GetYYAlc()) {
+			return value;
+		}
+		return allocator.CopyString(value.value());
+	}
+	static optional<list_entry_t> Persist(optional<list_entry_t> value, Vector &result, yyjson_alc *alc,
+	                                      JSONAllocator &allocator) {
+		if (value.has_value() && alc != allocator.GetYYAlc()) {
+			auto &entry = value.value();
+			auto strings = FlatVector::GetDataMutable<string_t>(ListVector::GetChildMutable(result));
+			for (idx_t i = entry.offset; i < entry.offset + entry.length; i++) {
+				strings[i] = allocator.CopyString(strings[i]);
+			}
+		}
+		return value;
 	}
 };
 

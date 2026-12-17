@@ -72,8 +72,19 @@ public:
 	static unique_ptr<FunctionLocalState> InitCastLocalState(CastLocalStateParameters &parameters);
 	static JSONFunctionLocalState &ResetAndGet(ExpressionState &state);
 
+	//! Releases the document of the previous row and returns the allocator
+	yyjson_alc *ResetDocumentAllocator();
+	//! Returns the allocator to parse a row with - results of large documents must be copied out of it
+	yyjson_alc *GetRowAllocator(const string_t &input);
+
 public:
+	//! Documents of at least this size are released after every row instead of after every vector
+	static constexpr idx_t LARGE_DOCUMENT_SIZE = 4096;
+
+	//! Memory that has to live as long as the result vector
 	shared_ptr<JSONAllocator> json_allocator;
+	//! Memory that is only needed while processing a single row
+	JSONAllocator document_allocator;
 };
 
 class JSONFunctions {

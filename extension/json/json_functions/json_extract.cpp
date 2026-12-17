@@ -25,9 +25,9 @@ static void ExtractFunction(DataChunk &args, ExpressionState &state, Vector &res
 
 static void SubscriptFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &local_state = JSONFunctionLocalState::ResetAndGet(state);
-	auto alc = local_state.json_allocator->GetYYAlc();
 	BinaryExecutor::Execute<string_t, string_t, string_t>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t input, string_t key) -> optional<string_t> {
+		    auto alc = local_state.GetRowAllocator(input);
 		    auto root = JSONCommon::ReadDocument(input, JSONCommon::READ_FLAG, alc)->root;
 		    optional_ptr<yyjson_val> value;
 		    uint32_t index;
@@ -36,9 +36,13 @@ static void SubscriptFunction(DataChunk &args, ExpressionState &state, Vector &r
 		    } else if (yyjson_is_arr(root) && TryCast::Operation<string_t, uint32_t>(key, index)) {
 			    value = yyjson_arr_get(root, index);
 		    }
-		    return value ? ExtractFromVal(value.get(), alc, result) : nullopt;
+		    if (!value) {
+			    return nullopt;
+		    }
+		    auto str = JSONCommon::WriteVal<yyjson_val>(value.get(), alc);
+		    return alc == local_state.json_allocator->GetYYAlc() ? str : local_state.json_allocator->CopyString(str);
 	    });
-	JSONAllocator::AddBuffer(result, alc);
+	local_state.json_allocator->AddBuffer(result);
 }
 
 ScalarFunctionSet JSONFunctions::GetSubscriptFunction() {

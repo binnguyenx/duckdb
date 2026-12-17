@@ -141,7 +141,7 @@ unique_ptr<FunctionData> JSONReadManyFunctionData::Bind(BindScalarFunctionInput 
 }
 
 JSONFunctionLocalState::JSONFunctionLocalState(Allocator &allocator)
-    : json_allocator(make_shared_ptr<JSONAllocator>(allocator)) {
+    : json_allocator(make_shared_ptr<JSONAllocator>(allocator)), document_allocator(allocator) {
 }
 
 JSONFunctionLocalState::JSONFunctionLocalState(Context &context)
@@ -162,6 +162,15 @@ JSONFunctionLocalState &JSONFunctionLocalState::ResetAndGet(ExpressionState &sta
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JSONFunctionLocalState>();
 	lstate.json_allocator->Reset();
 	return lstate;
+}
+
+yyjson_alc *JSONFunctionLocalState::ResetDocumentAllocator() {
+	document_allocator.Reset();
+	return document_allocator.GetYYAlc();
+}
+
+yyjson_alc *JSONFunctionLocalState::GetRowAllocator(const string_t &input) {
+	return input.GetSize() < LARGE_DOCUMENT_SIZE ? json_allocator->GetYYAlc() : ResetDocumentAllocator();
 }
 
 vector<ScalarFunctionSet> JSONFunctions::GetScalarFunctions() {
